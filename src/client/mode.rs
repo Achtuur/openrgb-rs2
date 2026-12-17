@@ -1,6 +1,8 @@
 use std::marker::PhantomData;
 
-use crate::{Controller, Direction, ModeData, ModeFlag, OpenRgbError, OpenRgbResult};
+use crate::{
+    Color, ColorMode, Controller, Direction, ModeData, ModeFlag, OpenRgbError, OpenRgbResult,
+};
 
 pub use flagset::FlagSet;
 
@@ -81,6 +83,14 @@ impl<'c> ControllerMode<'c> {
             pub fn brightness_min(&self) -> Option<u32>;
             /// The maximum brightness of this mode, if available.
             pub fn brightness_max(&self) -> Option<u32>;
+            /// The current color mode.
+            pub fn color_mode(&self) -> ColorMode;
+            /// The current mode palette.
+            pub fn colors(&self) -> &[Color];
+            /// The minimum palette size, if available.
+            pub fn colors_min(&self) -> Option<u32>;
+            /// The maximum palette size, if available.
+            pub fn colors_max(&self) -> Option<u32>;
             /// The direction of this mode, if available.
             pub fn direction(&self) -> Option<Direction>;
         }
@@ -226,6 +236,64 @@ impl ControllerModeBuilder<'_> {
         }
     }
 
+    /// Selects a supported color mode without replacing the stored palette.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the requested color mode is unsupported or the
+    /// stored palette has an invalid size. Use [`Self::set_colors`] to supply a new palette.
+    pub fn set_color_mode(&mut self, mode: ColorMode) -> OpenRgbResult<&mut Self> {
+        let flags = self.data.flags();
+        let supported = match mode {
+            ColorMode::None => self.data.color_mode() == ColorMode::None,
+            ColorMode::PerLED => flags.contains(ModeFlag::HasPerLEDColor),
+            ColorMode::Random => flags.contains(ModeFlag::HasRandomColor),
+            ColorMode::ModeSpecific => {
+                self.validate_palette(self.data.colors().len())?;
+                true
+            }
+        };
+        if !supported {
+            return Err(OpenRgbError::CommandError(format!(
+                "Unsupported color mode: {mode:?}"
+            )));
+        }
+        self.data.set_color_mode(mode);
+        Ok(self)
+    }
+
+    /// Replaces the palette and selects [`ColorMode::ModeSpecific`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the mode does not support a palette or its size is out of bounds.
+    pub fn set_colors(&mut self, colors: impl Into<Vec<Color>>) -> OpenRgbResult<&mut Self> {
+        let colors = colors.into();
+        self.validate_palette(colors.len())?;
+        self.data.set_colors(colors);
+        self.data.set_color_mode(ColorMode::ModeSpecific);
+        Ok(self)
+    }
+
+    fn validate_palette(&self, count: usize) -> OpenRgbResult<()> {
+        if !self.data.flags().contains(ModeFlag::HasModeSpecificColor) {
+            return Err(OpenRgbError::CommandError(
+                "Mode does not support mode-specific colors".to_owned(),
+            ));
+        }
+        let (Some(min), Some(max)) = (self.data.colors_min(), self.data.colors_max()) else {
+            return Err(OpenRgbError::CommandError(
+                "Missing palette bounds".to_owned(),
+            ));
+        };
+        if !(min as usize..=max as usize).contains(&count) {
+            return Err(OpenRgbError::CommandError(format!(
+                "Expected between {min} and {max} colors, got: {count}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Sets the direction of this mode.
     ///
     /// # Errors
@@ -240,5 +308,43 @@ impl ControllerModeBuilder<'_> {
 
         self.data.set_direction(dir);
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mode_palette() -> OpenRgbResult<()> {
+        let data = ModeData::test_palette_mode();
+        let mode = ControllerMode::new(&data, false);
+        assert_eq!(mode.colors_min(), Some(1));
+        assert_eq!(mode.colors_max(), Some(2));
+        let mut builder = mode.builder();
+        assert!(builder.set_color_mode(ColorMode::ModeSpecific).is_err());
+        let red = Color::new(255, 0, 0);
+        let palette = [red, Color::new(0, 0, 255)];
+        builder.set_colors([red])?.set_colors(palette)?;
+        assert_eq!(builder.data.color_mode(), ColorMode::ModeSpecific);
+        assert!(builder.set_colors([]).is_err());
+        assert!(builder.set_colors([red; 3]).is_err());
+        assert!(builder.set_color_mode(ColorMode::PerLED).is_err());
+        assert_eq!(builder.data.color_mode(), ColorMode::ModeSpecific);
+        builder.set_color_mode(ColorMode::Random)?;
+        assert_eq!(builder.data.color_mode(), ColorMode::Random);
+        builder.set_color_mode(ColorMode::ModeSpecific)?;
+        assert_eq!(builder.data.colors(), palette);
+        assert_eq!(mode.color_mode(), ColorMode::Random);
+        assert!(mode.colors().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_unsupported_palette() {
+        let data = ModeData::test_mode();
+        let mut builder = ControllerModeBuilder::new(&data);
+        assert!(builder.set_colors([Color::new(1, 2, 3)]).is_err());
+        assert_eq!(builder.data, data);
     }
 }

@@ -165,10 +165,10 @@ pub struct ModeData {
     /// Mode colors.
     colors: Vec<Color>,
 
-    /// Mode minimum colors (if mode has non empty [`ModeData::colors`] list).
+    /// Minimum palette size.
     colors_min: u32,
 
-    /// Mode minimum colors (if mode has non empty [`ModeData::colors`] list).
+    /// Maximum palette size.
     colors_max: u32,
 
     /// Mode direction.
@@ -287,6 +287,14 @@ impl ModeData {
         }
     }
 
+    pub(crate) fn set_color_mode(&mut self, mode: ColorMode) {
+        self.color_mode = mode;
+    }
+
+    pub(crate) fn set_colors(&mut self, colors: Vec<Color>) {
+        self.colors = colors;
+    }
+
     /// Returns the color mode of this mode.
     pub fn color_mode(&self) -> ColorMode {
         self.color_mode
@@ -299,16 +307,18 @@ impl ModeData {
 
     /// Returns the minimum number of colors for this mode.
     ///
-    /// Returns `None` if the mode does not have any colors.
+    /// Available for modes with a palette or support for mode-specific colors.
     pub fn colors_min(&self) -> Option<u32> {
-        (!self.colors.is_empty()).then_some(self.colors_min)
+        (!self.colors.is_empty() || self.flags.contains(ModeFlag::HasModeSpecificColor))
+            .then_some(self.colors_min)
     }
 
     /// Returns the maximum number of colors for this mode.
     ///
-    /// Returns `None` if the mode does not have any colors.
+    /// Available for modes with a palette or support for mode-specific colors.
     pub fn colors_max(&self) -> Option<u32> {
-        (!self.colors.is_empty()).then_some(self.colors_max)
+        (!self.colors.is_empty() || self.flags.contains(ModeFlag::HasModeSpecificColor))
+            .then_some(self.colors_max)
     }
 }
 
@@ -326,10 +336,10 @@ impl DeserFromBuf for ModeData {
         let speed_max = buf.read_value()?;
         let brightness_min = buf.read_value()?;
         let brightness_max = buf.read_value()?;
-        let brightness = buf.read_value()?;
         let colors_min = buf.read_value()?;
         let colors_max = buf.read_value()?;
         let speed = buf.read_value()?;
+        let brightness = buf.read_value()?;
         let direction = buf.read_value::<Direction>()?;
         let color_mode = buf.read_value()?;
         let colors = buf.read_value::<Vec<Color>>()?;
@@ -367,10 +377,10 @@ impl SerToBuf for ModeData {
             .push_value(self.speed_max)?
             .push_value(&self.brightness_min)?
             .push_value(&self.brightness_max)?
-            .push_value(&self.brightness)?
             .push_value(self.colors_min)?
             .push_value(self.colors_max)?
             .push_value(self.speed)?
+            .push_value(&self.brightness)?
             .push_value(self.direction)?
             .push_value(self.color_mode)?
             .push_value(&self.colors)?;
@@ -461,10 +471,10 @@ mod tests {
             .push_value(1000_u32)? // speed_max
             .push_value(1_u32)? // brightness_min
             .push_value(1024_u32)? // brightness_max
-            .push_value(512_u32)? // brightness
             .push_value(0_u32)? // colors_min
             .push_value(256_u32)? // colors_max
             .push_value(51_u32)? // speed
+            .push_value(512_u32)? // brightness
             .push_value(4_u32)? // direction
             .push_value(1_u32)? // color_mode
             .push_value([
@@ -513,37 +523,84 @@ mod tests {
         Ok(())
     }
 
+    impl ModeData {
+        pub(crate) fn test_mode() -> Self {
+            ModeData {
+                id: u32::MAX,
+                name: "test".to_owned(),
+                value: Some(46),
+                flags: HasDirection | HasSpeed | HasBrightness,
+                speed_min: 10,
+                speed_max: 1000,
+                brightness_min: ProtocolOption::Some(1),
+                brightness_max: ProtocolOption::Some(231),
+                colors_min: 0,
+                colors_max: 256,
+                speed: 51,
+                brightness: ProtocolOption::Some(50),
+                direction: Direction::Horizontal,
+                color_mode: ColorMode::PerLED,
+                colors: vec![
+                    Color {
+                        r: 37,
+                        g: 54,
+                        b: 126,
+                    },
+                    Color {
+                        r: 37,
+                        g: 54,
+                        b: 255,
+                    },
+                ],
+            }
+        }
+
+        pub(crate) fn test_palette_mode() -> Self {
+            Self {
+                flags: HasModeSpecificColor | HasRandomColor,
+                colors_min: 1,
+                colors_max: 2,
+                colors: Vec::new(),
+                color_mode: ColorMode::Random,
+                ..Self::test_mode()
+            }
+        }
+    }
+
+    #[test]
+    fn test_mode_wire_order() -> Result<(), Box<dyn Error>> {
+        // Read individual fields so a matching decoder bug cannot hide a serialization error.
+        let mode = ModeData::test_mode();
+        for version in [2, 3, 5, 6] {
+            let mut buf = WriteMessage::new(version);
+            buf.write_value(&mode)?;
+            let mut msg = buf.to_received_msg();
+            assert_eq!(msg.read_value::<String>()?, "test");
+            if version < 6 {
+                assert_eq!(msg.read_value::<i32>()?, 46);
+            }
+            assert_eq!(msg.read_value::<FlagSet<ModeFlag>>()?, mode.flags());
+            assert_eq!(msg.read_value::<u32>()?, 10); // speed_min
+            assert_eq!(msg.read_value::<u32>()?, 1000); // speed_max
+            if version >= 3 {
+                assert_eq!(msg.read_value::<u32>()?, 1); // brightness_min
+                assert_eq!(msg.read_value::<u32>()?, 231); // brightness_max
+            }
+            assert_eq!(msg.read_value::<u32>()?, 0); // colors_min
+            assert_eq!(msg.read_value::<u32>()?, 256); // colors_max
+            assert_eq!(msg.read_value::<u32>()?, 51); // speed
+            if version >= 3 {
+                assert_eq!(msg.read_value::<u32>()?, 50); // brightness
+            }
+            assert_eq!(msg.read_value::<Direction>()?, Direction::Horizontal);
+        }
+        Ok(())
+    }
+
     #[test]
     #[tracing_test::traced_test]
     fn test_write_001() -> Result<(), Box<dyn Error>> {
-        let mode = ModeData {
-            id: u32::MAX,
-            name: "test".to_owned(),
-            value: Some(46),
-            flags: HasDirection | HasSpeed | HasBrightness,
-            speed_min: 10,
-            speed_max: 1000,
-            brightness_min: ProtocolOption::Some(1),
-            brightness_max: ProtocolOption::Some(231),
-            colors_min: 0,
-            colors_max: 256,
-            speed: 51,
-            brightness: ProtocolOption::Some(50),
-            direction: Direction::Horizontal,
-            color_mode: ColorMode::PerLED,
-            colors: vec![
-                Color {
-                    r: 37,
-                    g: 54,
-                    b: 126,
-                },
-                Color {
-                    r: 37,
-                    g: 54,
-                    b: 255,
-                },
-            ],
-        };
+        let mode = ModeData::test_mode();
 
         // `value` field should be set here
         let mut buf = WriteMessage::new(5);
